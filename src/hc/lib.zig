@@ -1,6 +1,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// Device, inode, and Linux mount id of an open descriptor.
+pub const file_id = @import("file_id.zig");
+
+test {
+    _ = file_id;
+}
+
 /// Set Windows console input/output code page to UTF-8 so digests and paths
 /// print correctly. No-op on non-Windows.
 pub fn setupConsoleUtf8() void {

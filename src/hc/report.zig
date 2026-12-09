@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const t = @import("types");
+const file_id = @import("lib").file_id;
 
 /// Output of one file or dir run. Records go to the console as soon as they
 /// are committed, are copied into the `-o` save file when one is given, and
@@ -181,43 +182,9 @@ pub const Report = struct {
 
 const FileIdentity = struct { device: u64, inode: u128 };
 
-fn deviceId(comptime Dev: type, dev: Dev) u64 {
-    return if (@typeInfo(Dev).int.signedness == .unsigned)
-        @intCast(dev)
-    else
-        @bitCast(@as(i64, dev));
-}
-
 fn fileIdentity(file: std.Io.File) error{StatFailed}!FileIdentity {
-    if (builtin.target.os.tag == .windows) {
-        const windows = std.os.windows;
-        const FileIdInfo = extern struct { volume: u64, id: [16]u8 };
-        const api = struct {
-            extern "kernel32" fn GetFileInformationByHandleEx(windows.HANDLE, c_int, *FileIdInfo, windows.DWORD) callconv(.winapi) windows.BOOL;
-        };
-        var info: FileIdInfo = undefined;
-        if (api.GetFileInformationByHandleEx(file.handle, 18, &info, @sizeOf(FileIdInfo)) == .FALSE) return error.StatFailed;
-        return .{ .device = info.volume, .inode = std.mem.readInt(u128, &info.id, .little) };
-    }
-    if (builtin.target.os.tag == .linux) {
-        const linux = std.os.linux;
-        var stat: linux.Statx = undefined;
-        while (true) switch (linux.errno(linux.statx(file.handle, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &stat))) {
-            .SUCCESS => {
-                if (!stat.mask.INO) return error.StatFailed;
-                return .{ .device = (@as(u64, stat.dev_major) << 32) | stat.dev_minor, .inode = stat.ino };
-            },
-            .INTR => continue,
-            else => return error.StatFailed,
-        };
-    }
-    var stat: std.c.Stat = undefined;
-    const fstat = if (std.posix.lfs64_abi) std.c.fstat64 else std.c.fstat;
-    while (true) switch (std.posix.errno(fstat(file.handle, &stat))) {
-        .SUCCESS => return .{ .device = deviceId(@TypeOf(stat.dev), stat.dev), .inode = @intCast(stat.ino) },
-        .INTR => continue,
-        else => return error.StatFailed,
-    };
+    const id = try file_id.idOf(file.handle);
+    return .{ .device = id.dev, .inode = id.ino };
 }
 
 fn writeWithCrlf(io: std.Io, f: *std.Io.File, bytes: []const u8) !void {
@@ -379,20 +346,4 @@ test "Report ignores its temporary file during a walk" {
     const saved = try cwd.readFileAlloc(io, base ++ "/report.txt", std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(saved);
     try std.testing.expectEqualStrings(if (builtin.target.os.tag == .windows) "record\r\n" else "record\n", saved);
-}
-
-test "deviceId preserves unsigned high bits and signed device identifiers" {
-    // Arrange
-    const unsigned: u64 = std.math.maxInt(u64);
-    const signed: i32 = -1;
-
-    // Act
-    const unsigned_id = deviceId(u64, unsigned);
-    const signed_id = deviceId(i32, signed);
-    const positive_id = deviceId(i32, 42);
-
-    // Assert
-    try std.testing.expectEqual(std.math.maxInt(u64), unsigned_id);
-    try std.testing.expectEqual(std.math.maxInt(u64), signed_id);
-    try std.testing.expectEqual(@as(u64, 42), positive_id);
 }
