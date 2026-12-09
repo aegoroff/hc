@@ -23,7 +23,6 @@ const BinaryOp = expr.BinaryOp;
 
 pub const Error = builtins.Error || error{
     UndefinedName,
-    DuplicateField,
     QueryTooDeep,
     CallChild,
     /// Invalid regex pattern for `~` / `!~` (§5.3 / §8).
@@ -149,12 +148,10 @@ pub fn evalExpr(ctx: Ctx, e: *const Expr, env: *Env, depth: u32) Error!Value {
             }
         },
         .record => |fields| {
+            // Names are fixed in the plan. `inferExprType` already rejected
+            // duplicates, so a row only evaluates the field values.
             const out_fields = try ctx.allocator.alloc(value.RecordField, fields.len);
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
-            defer seen.deinit(ctx.allocator);
             for (fields, 0..) |f, i| {
-                if ((try seen.fetchPut(ctx.allocator, f.name, {})) != null)
-                    return failExpr(f.expr, error.DuplicateField);
                 out_fields[i] = .{
                     .name = f.name,
                     .value = try evalExpr(ctx, f.expr, env, depth),
