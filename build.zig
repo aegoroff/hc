@@ -986,7 +986,8 @@ fn buildL2h(
 
     switch (builtin.target.os.tag) {
         .linux => {
-            flex_args = &[_][]const u8{ "flex", "--fast", flex_opt, flex_hdr_opt, flex_input };
+            // Flex 2.6.10 emits invalid C with --fast for the anchored comment rule.
+            flex_args = &[_][]const u8{ "flex", flex_opt, flex_hdr_opt, flex_input };
             bison_args = &[_][]const u8{ "bison", bison_opt, "-dy", "-Wno-yacc", "-Wno-other", bison_input };
         },
         .windows => {

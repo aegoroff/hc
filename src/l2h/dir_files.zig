@@ -51,7 +51,7 @@ pub const DirFileIter = struct {
                 .file => |wf| {
                     if (comptime builtin.target.os.tag == .windows) return .{ .path = wf.path };
                     const root = self.root orelse blk: {
-                        const r = state.walk_roots.getOrOpen(self.io, state.gpa, self.root_path, walk.root) catch |err| {
+                        const r = state.walk_roots.getOrOpen(self.io, state.gpa, walk.root) catch |err| {
                             gpa.free(wf.path);
                             if (err == error.OutOfMemory) return error.OutOfMemory;
                             if (self.skip_errors) {

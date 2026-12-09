@@ -1727,6 +1727,69 @@ test "compile+run walk files stay hashable after script into binding" {
     try std.testing.expectEqualStrings("", got.err);
 }
 
+test "compile+run replaced walk directory is read from the new directory" {
+    // Arrange: one translation unit, two queries. Between them the walked
+    // directory is renamed away and a new directory is created at the same path.
+    setup();
+    state.syntax_check = false;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const perms = std.Io.Dir.Permissions.default_dir;
+    try tmp.dir.createDir(state.io, "sample", perms);
+    try tmp.dir.writeFile(state.io, .{ .sub_path = "sample/a.txt", .data = "hello" });
+    const dir_path = try tmpQueryPath(std.testing.allocator, tmp);
+    defer std.testing.allocator.free(dir_path);
+    const sample = try tmpFileQueryPath(std.testing.allocator, dir_path, "sample");
+    defer std.testing.allocator.free(sample);
+    const query = try std.testing.allocator.print(
+        "from dir d in '{s}' from file f in d select f.md5;",
+        .{sample},
+    );
+    defer std.testing.allocator.free(query);
+
+    const Callback = struct {
+        fn cb(ast: ?*c.fend_node_t) callconv(.c) void {
+            if (front.handleQueryAst(ast)) |r| noteReported(r);
+        }
+    };
+    state.source_name = "<query>";
+    state.source_text = query;
+    state.had_error = false;
+    diag.clearLast();
+    diag.setOnReported(noteReported);
+    defer diag.setOnReported(null);
+    run_err_len = 0;
+    const saved_stderr = test_stderr.mute();
+    defer if (saved_stderr >= 0) test_stderr.restore(saved_stderr);
+    front.fend_translation_unit_init(Callback.cb);
+    defer front.fend_translation_unit_cleanup();
+
+    out_writer = .fixed(&out_buf);
+    _ = try front.parseQuery(query);
+    try std.testing.expect(!state.had_error);
+    try std.testing.expectEqualStrings(
+        "5d41402abc4b2a76b9719d911017c592\n",
+        std.Io.Writer.buffered(&out_writer),
+    );
+
+    // Act
+    try tmp.dir.rename("sample", tmp.dir, "sample_old", state.io);
+    try tmp.dir.createDir(state.io, "sample", perms);
+    try tmp.dir.writeFile(state.io, .{ .sub_path = "sample/a.txt", .data = "world" });
+    state.had_error = false;
+    run_err_len = 0;
+    out_writer = .fixed(&out_buf);
+    _ = try front.parseQuery(query);
+
+    // Assert: md5("world"), and the query still succeeds.
+    try std.testing.expect(!state.had_error);
+    try std.testing.expectEqualStrings("", run_err_buf[0..run_err_len]);
+    try std.testing.expectEqualStrings(
+        "7d793037a0760186574b0282f2f435e7\n",
+        std.Io.Writer.buffered(&out_writer),
+    );
+}
+
 test "compile+run dir.tree() does not mutate original dir" {
     // Arrange
     var tmp = std.testing.tmpDir(.{});
