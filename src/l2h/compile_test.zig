@@ -1397,7 +1397,9 @@ test "compile+run file.name keeps backslash in POSIX file name" {
     try std.testing.expectEqualStrings("a\\\\b.txt\n", got.out);
 }
 
-test "compile+run from string keeps path escaping on a file name" {
+test "compile+run from string escapes a newline in a POSIX file name" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+
     // Arrange
     setup();
     var tmp = std.testing.tmpDir(.{});

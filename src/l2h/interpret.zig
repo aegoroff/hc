@@ -1289,6 +1289,26 @@ test "eval string size and md5" {
     try std.testing.expectEqualStrings("900150983cd24fb0d6963f7d28e17f72", md5_v.string.bytes);
 }
 
+test "from string preserves path escaping for a file name" {
+    // Arrange
+    const gpa = std.testing.allocator;
+    var buf: [32]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    const ctx = testCtx(gpa, &writer);
+    var env: Env = .{};
+    defer env.deinit(gpa);
+    try env.put(gpa, "f", Value.filePath("a\nb.txt"));
+    var file: Expr = .{ .kind = .{ .name = "f" } };
+    var name: Expr = .{ .kind = .{ .prop = .{ .recv = &file, .prop = "name", .access = .name } } };
+
+    // Act
+    const bound = try bindSource(ctx, .string, &name, &env, 0);
+    try sink.print(ctx, bound.one);
+
+    // Assert
+    try std.testing.expectEqualStrings("a\\nb.txt\n", writer.buffered());
+}
+
 test "negative file window method is InvalidWindow" {
     // Arrange
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
