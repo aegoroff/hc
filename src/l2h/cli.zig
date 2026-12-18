@@ -7,6 +7,7 @@
 const std = @import("std");
 const yazap = @import("yazap");
 const lib = @import("lib");
+const test_stderr = @import("test_stderr.zig");
 
 const App = yazap.App;
 const Arg = yazap.Arg;
@@ -84,6 +85,10 @@ const value_option_short = [_]u8{ 'q', 'f' };
 /// Long names of options that take a value.
 const value_option_long = [_][]const u8{ "query", "file" };
 
+fn isValueOptionTok(opt: []const u8) bool {
+    return lib.isBareNamedOption(opt, &value_option_short, &value_option_long);
+}
+
 fn shouldAttach(opt_tok: []const u8, next_tok: []const u8) bool {
     // yazap skips empty argv elements; rewrite `-q ""` into `-q=` so an empty
     // query is captured (same approach as hc's normalizeArgv).
@@ -112,11 +117,19 @@ pub fn run(
     }
 
     const argv_norm = try lib.normalizeArgv(gpa, argv, shouldAttach);
+    const separated = try lib.separateEqualsValue(gpa, argv_norm, isValueOptionTok);
+    if (separated.rejected) |tok| {
+        var err_buf: [128]u8 = undefined;
+        var err_w = std.Io.File.stderr().writer(io, &err_buf);
+        err_w.interface.print("error: unrecognized option '{s}'\n", .{tok}) catch {};
+        err_w.interface.flush() catch {};
+        return error.InvalidOptions;
+    }
 
     const matches = blk: {
         const yazap_out = try YazapStdoutRedirect.begin();
         defer yazap_out.restore();
-        break :blk app.parseFrom(io, argv_norm) catch |err| switch (err) {
+        break :blk app.parseFrom(io, separated.argv) catch |err| switch (err) {
             error.UnrecognizedCommand,
             error.SubcommandNotProvided,
             error.UnrecognizedOption,
@@ -164,6 +177,38 @@ test "file option selects file input" {
     // Assert
     try std.testing.expectEqualDeep(Input{ .file = "query.l2h" }, result.input);
     try std.testing.expect(!result.syntax_check);
+}
+
+test "query== keeps a leading equals" {
+    // Arrange
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const argv = [_][:0]const u8{"--query==abc"};
+
+    // Act
+    const result = try run(arena.allocator(), std.testing.io, &argv);
+
+    // Assert
+    try std.testing.expectEqualDeep(Input{ .query = "=abc" }, result.input);
+}
+
+test "--= and --- options are rejected instead of panicking" {
+    // Arrange
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const saved_stderr = test_stderr.mute();
+    defer if (saved_stderr >= 0) test_stderr.restore(saved_stderr);
+    const bad = [_][:0]const u8{ "--=", "---=", "-qf==x" };
+
+    for (bad) |tok| {
+        const argv = [_][:0]const u8{tok};
+
+        // Act
+        const err = run(arena.allocator(), std.testing.io, &argv);
+
+        // Assert
+        try std.testing.expectError(error.InvalidOptions, err);
+    }
 }
 
 test "long options work" {

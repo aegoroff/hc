@@ -70,12 +70,22 @@ pub const FileWindow = t.FileWindow;
 pub const FileDigest = t.FileDigest;
 pub const FileDigestError = t.FileDigestError;
 
-/// POSIX fallback for `error.NameTooLong`: opens `sub_path` relative to
-/// `dir` one '/'-component at a time, so every openat path argument stays
-/// under PATH_MAX even when the whole path does not. Intermediate components
-/// open as directories; the last inherits `final_flags`.
+/// POSIX fallback for `error.NameTooLong`: opens `sub_path` one '/'-component
+/// at a time, so every openat path argument stays under PATH_MAX even when
+/// the whole path does not. Intermediate components open as directories; the
+/// last inherits `final_flags`. An absolute path starts at an open `/`.
+/// `AT.FDCWD` would resolve the first component against the working directory
+/// and hash a different file when that relative path exists.
 fn openLongRel(dir: std.Io.Dir, sub_path: []const u8, final_flags: std.posix.O) std.posix.OpenError!std.Io.File {
-    var cur: std.posix.fd_t = if (sub_path.len > 0 and sub_path[0] == '/') std.posix.AT.FDCWD else dir.handle;
+    const absolute = sub_path.len > 0 and sub_path[0] == '/';
+    const root_fd: ?std.posix.fd_t = if (absolute)
+        try std.posix.openat(std.posix.AT.FDCWD, "/", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0)
+    else
+        null;
+    defer if (root_fd) |fd| {
+        _ = std.posix.system.close(fd);
+    };
+    var cur: std.posix.fd_t = if (root_fd) |fd| fd else dir.handle;
     var opened: ?std.posix.fd_t = null;
     errdefer if (opened) |fd| {
         _ = std.posix.system.close(fd);
@@ -1138,6 +1148,133 @@ test "file functions resolve a path longer than PATH_MAX component-wise" {
     try std.testing.expectEqual(@as(u64, 5), size);
 }
 
+/// Creates `rel` component by component. `rel` may exceed PATH_MAX.
+fn writeDeepFile(io: std.Io, rel: []const u8, content: []const u8) !void {
+    const perms = std.Io.Dir.Permissions.default_dir;
+    var cur = std.Io.Dir.cwd();
+    var owned: ?std.Io.Dir = null;
+    defer if (owned) |d| d.close(io);
+    var rest = rel;
+    while (true) {
+        const sep = std.mem.findScalar(u8, rest, '/');
+        const comp = if (sep) |i| rest[0..i] else rest;
+        const tail = if (sep) |i| rest[i + 1 ..] else "";
+        if (comp.len == 0) {
+            if (tail.len == 0) return error.FileNotFound;
+            rest = tail;
+            continue;
+        }
+        if (tail.len == 0) {
+            var f = try cur.createFile(io, comp, .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io, content);
+            return;
+        }
+        cur.createDir(io, comp, perms) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        const next = try cur.openDir(io, comp, .{});
+        if (owned) |old| old.close(io);
+        owned = next;
+        cur = next;
+        rest = tail;
+    }
+}
+
+/// Deletes `rel` and then each parent directory that is empty afterwards.
+fn removeDeepFile(io: std.Io, dir: std.Io.Dir, rel: []const u8) void {
+    const sep = std.mem.findScalar(u8, rel, '/');
+    const comp = if (sep) |i| rel[0..i] else rel;
+    const tail = if (sep) |i| rel[i + 1 ..] else "";
+    if (comp.len == 0) {
+        if (tail.len > 0) removeDeepFile(io, dir, tail);
+        return;
+    }
+    if (tail.len == 0) {
+        dir.deleteFile(io, comp) catch {};
+        return;
+    }
+    var child = dir.openDir(io, comp, .{}) catch return;
+    defer child.close(io);
+    removeDeepFile(io, child, tail);
+    dir.deleteDir(io, comp) catch {};
+}
+
+test "file functions resolve an absolute path longer than PATH_MAX from the root" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    // Arrange: the absolute file holds "right". The same path with the
+    // leading '/' dropped, created relative to cwd, holds "wrong". A walk
+    // that starts at cwd hashes "wrong".
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = std.testing.allocator;
+    const base = "modes_file_longpath_abs";
+    const comp = "dddddddddddddddd";
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    var rel_buf = std.Io.Writer.Allocating.init(gpa);
+    defer rel_buf.deinit();
+    try rel_buf.writer.writeAll(base);
+    for (0..253) |_| try rel_buf.writer.print("/{s}", .{comp});
+    try rel_buf.writer.writeAll("/payload.txt");
+    const rel = rel_buf.written();
+    try writeDeepFile(io, rel, "right");
+
+    var cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwd_buf);
+    const cwd = cwd_buf[0..cwd_len];
+    var abs_buf = std.Io.Writer.Allocating.init(gpa);
+    defer abs_buf.deinit();
+    try abs_buf.writer.writeAll(cwd);
+    if (cwd.len > 1) try abs_buf.writer.writeByte('/');
+    try abs_buf.writer.writeAll(rel);
+    const absolute = abs_buf.written();
+    try std.testing.expect(absolute.len > 1 and absolute[0] == '/');
+    const decoy = absolute[1..];
+    if (std.mem.eql(u8, decoy, rel)) return error.SkipZigTest;
+    defer removeDeepFile(io, std.Io.Dir.cwd(), decoy);
+    try writeDeepFile(io, decoy, "wrong");
+    try std.testing.expect(absolute.len > std.Io.Dir.max_path_bytes);
+
+    const tiger = hashes.getHash("tiger").?;
+    var want: [t.MAX_DIGEST_SIZE]u8 align(8) = std.mem.zeroes([t.MAX_DIGEST_SIZE]u8);
+    hashes.compute(tiger, "right", want[0..tiger.hash_length]);
+    var decoy_digest: [t.MAX_DIGEST_SIZE]u8 align(8) = std.mem.zeroes([t.MAX_DIGEST_SIZE]u8);
+    hashes.compute(tiger, "wrong", decoy_digest[0..tiger.hash_length]);
+
+    // Act
+    const got = try createFileDigest(tiger, std.Io.Dir.cwd(), absolute, .{}, io);
+    const kind = try pathKind(io, std.Io.Dir.cwd(), absolute);
+    const size = try fileSize(io, std.Io.Dir.cwd(), absolute);
+
+    // Assert
+    try std.testing.expectEqualSlices(u8, want[0..tiger.hash_length], got.slice());
+    try std.testing.expect(!std.mem.eql(u8, got.slice(), decoy_digest[0..tiger.hash_length]));
+    try std.testing.expectEqual(std.Io.File.Kind.file, kind);
+    try std.testing.expectEqual(@as(u64, 5), size);
+}
+
+test "checksum text mode keeps a leading star or space in the file name" {
+    // Arrange: GNU *sum reads the byte after the digest as a mode marker.
+    // Two spaces mean text mode, so the name starts at the next byte.
+    const outcome = testHashed(null);
+    const opts: t.FileOptions = .{ .low_case = true };
+    var star_buf: [64]u8 = undefined;
+    var star: std.Io.Writer = .fixed(&star_buf);
+    var space_buf: [64]u8 = undefined;
+    var space: std.Io.Writer = .fixed(&space_buf);
+
+    // Act
+    try writeOutcome(&star, "*foo", &outcome, .checksum, &opts);
+    try writeOutcome(&space, " foo", &outcome, .checksum, &opts);
+
+    // Assert
+    try std.testing.expectEqualStrings("deadbeef  *foo\n", std.Io.Writer.buffered(&star));
+    try std.testing.expectEqualStrings("deadbeef   foo\n", std.Io.Writer.buffered(&space));
+}
+
 fn renderOutcome(
     buf: []u8,
     outcome: FileOutcome,
@@ -1214,7 +1351,7 @@ test "writeOutcome sfv prints the base name and checksum puts the digest first" 
 
     // Assert
     try std.testing.expectEqualStrings("a.txt    deadbeef\n", sfv);
-    try std.testing.expectEqualStrings("deadbeef dir/a.txt\n", checksum);
+    try std.testing.expectEqualStrings("deadbeef  dir/a.txt\n", checksum);
 }
 
 test "writeOutcome keeps a newline or bar inside the file name on one line" {
@@ -1236,7 +1373,7 @@ test "writeOutcome keeps a newline or bar inside the file name on one line" {
 
     // Assert
     try std.testing.expectEqualStrings("a\\nb\\|c | 3 bytes | deadbeef\n", std.Io.Writer.buffered(&listing));
-    try std.testing.expectEqualStrings("\\deadbeef a\\nb|c\n", std.Io.Writer.buffered(&checksum));
+    try std.testing.expectEqualStrings("\\deadbeef  a\\nb|c\n", std.Io.Writer.buffered(&checksum));
     try std.testing.expectEqualStrings("a\\nb|c    deadbeef\n", std.Io.Writer.buffered(&sfv));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, std.Io.Writer.buffered(&listing), "\n"));
 }
@@ -1253,9 +1390,9 @@ test "writeOutcome checksum marks an escaped backslash in GNU format" {
 
     // Assert
     const expected = if (comptime builtin.target.os.tag == .windows)
-        "deadbeef a\\b\n"
+        "deadbeef  a\\b\n"
     else
-        "\\deadbeef a\\\\b\n";
+        "\\deadbeef  a\\\\b\n";
     try std.testing.expectEqualStrings(expected, std.Io.Writer.buffered(&out));
 }
 

@@ -215,6 +215,9 @@ fn bindSource(
     if (kind == .file and src_val == .dir) {
         return .{ .dir_files = src_val.dir };
     }
+    // String → String keeps digest and path flags (§5.3, `f.name` escaping).
+    // Rebuilding via `plainStr` would drop them.
+    if (kind == .string and src_val == .string) return .{ .one = src_val };
     // Singleton: string path/digest only — no File/Dir/Hash cross-kind coercion (§3.3).
     const payload = switch (src_val) {
         .string => |s| s.bytes,
@@ -856,8 +859,9 @@ fn bindScriptValues(pc: *PipeCtx, name: []const u8, items: []const Value) Error!
         break :blk .{ .seq = seq };
     };
     // Copy first so a failed dupe leaves the previous binding in place.
-    const owned = try binding.dupe(pc.script_alloc);
+    var owned = try binding.dupe(pc.script_alloc);
     errdefer owned.free(pc.script_alloc);
+    owned.retainWalks();
     try storeScriptBinding(pc, name, owned);
 }
 
@@ -1245,6 +1249,7 @@ fn keyEqualsCached(
 /// terminal `into id;` and frees the previous value when the same name is
 /// bound again. It must outlive the query arena in `ctx.allocator`.
 pub fn run(ctx: Ctx, query: *const plan.From, script: *Env, script_alloc: std.mem.Allocator) Error!void {
+    defer state.walk_roots.releaseUnused(ctx.io);
     try runPipeline(ctx, query, script, script, 0, .sink, script_alloc);
 }
 

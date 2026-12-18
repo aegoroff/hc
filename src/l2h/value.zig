@@ -3,6 +3,7 @@
 const std = @import("std");
 const lib = @import("lib");
 const plan = @import("plan.zig");
+const state = @import("state.zig");
 
 /// String payload. `is_digest` marks hash-property results (§5.3): equality / join /
 /// orderby use case-insensitive compare when either side is a digest.
@@ -30,11 +31,14 @@ pub const FileVal = struct {
     /// stay usable. `path` remains the display text. Null for path literals.
     walk: ?WalkRef = null,
 
-    /// The root handle is borrowed from `state.walk_roots` and outlives every
-    /// value; `dupe` copies it, `free` never closes it. `rel` is owned.
+    /// The root handle is borrowed from `state.walk_roots`. `dupe` copies the
+    /// handle and clears `kept`. `free` drops a script borrow when `kept` is
+    /// set; it does not close the descriptor. `rel` is owned.
     pub const WalkRef = struct {
         root: std.Io.Dir,
         rel: []const u8,
+        /// This value holds one `WalkRoots` borrow (script `into`).
+        kept: bool = false,
     };
 
     /// Same path/limit, new hash-window start (§4.5 `offset(n)`).
@@ -284,6 +288,23 @@ pub const Value = union(enum) {
         };
     }
 
+    /// Count script borrows for every walk handle in this value. `dupe` clears
+    /// `kept`, so only the copy stored in the script env is counted.
+    pub fn retainWalks(self: *Value) void {
+        switch (self.*) {
+            .file => |*f| {
+                if (f.walk) |*w| {
+                    if (w.kept) return;
+                    state.walk_roots.retain(w.root);
+                    w.kept = true;
+                }
+            },
+            .record => |r| for (r.fields) |*field| field.value.retainWalks(),
+            .seq => |s| for (s.items) |*item| item.retainWalks(),
+            else => {},
+        }
+    }
+
     /// Release memory from `dupe`. `int` and `bool` are no-ops.
     /// Payloads must be owned by `gpa`; row values that alias a plan or a
     /// script binding must not be freed here.
@@ -292,8 +313,11 @@ pub const Value = union(enum) {
             .string => |s| gpa.free(s.bytes),
             .file => |f| {
                 gpa.free(f.path);
-                // The walk-root handle belongs to state.walk_roots, not the value.
-                if (f.walk) |w| gpa.free(w.rel);
+                // The descriptor stays open until `releaseUnused` or `deinit`.
+                if (f.walk) |w| {
+                    if (w.kept) state.walk_roots.release(w.root);
+                    gpa.free(w.rel);
+                }
             },
             .dir => |d| gpa.free(d.path),
             .hash => |h| {
@@ -576,12 +600,15 @@ test "Value.dupe file copies the walk ref; free keeps the root handle open" {
     } };
 
     // Act
-    const owned = try f.dupe(gpa);
+    var kept_src = f;
+    kept_src.file.walk.?.kept = true;
+    const owned = try kept_src.dupe(gpa);
 
     // Assert
     try std.testing.expectEqualStrings("some/long/display/path.txt", owned.file.path);
     try std.testing.expectEqualStrings("path.txt", owned.file.walk.?.rel);
     try std.testing.expectEqual(root.handle, owned.file.walk.?.root.handle);
+    try std.testing.expect(!owned.file.walk.?.kept);
     owned.free(gpa);
     // free releases rel but must not close the borrowed root handle.
     const st = try root.statFile(io, ".", .{});

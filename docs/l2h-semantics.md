@@ -140,7 +140,7 @@ The opening `from`, and any later `from` further down in the body, is where data
 
 | Declaration | Produced sequence |
 |-------------|-------------------|
-| `from string x in E` | Singleton: one `String` from evaluating `E` (must be a `String` value; no path/digest coercion from `File`/`Dir`/`Hash`) |
+| `from string x in E` | Singleton: the `String` from evaluating `E` (must already be a `String`; no coercion from `File`/`Dir`/`Hash`). A digest stays a digest and a path stays a path |
 | `from file x in E` | Singleton: one `File` for path `E` when `E` is a string path (error if missing or not a regular file after following symlinks); or a Dir walk when `E` is a `Dir` (§3.4) |
 | `from dir x in E` | Singleton: one `Dir` for path `E` when `E` is a string path (error if missing or not a directory) |
 | `from hash x in E` | Singleton: one `Hash` whose digest comes from `E` (must be a `String` digest payload; no coercion from `File`/`Dir` paths) |
@@ -365,7 +365,7 @@ select { f.crc32, f.name }.sfv();   -- order in the object does not matter
 from file f in '/tmp/a'
 let o = { f.path, f.crc32 }
 select o.checksum();
-# → <crc> /tmp/a     (always digest, then path; one space, GNU *sum -c compatible)
+# → <crc>  /tmp/a     (always digest, then path; two spaces, GNU *sum -c text mode)
 ```
 
 `sfv` and `checksum` look fields up **by name** and always emit a **fixed** layout. The declaration order inside `{…}` doesn't matter at all:
@@ -373,14 +373,14 @@ select o.checksum();
 | Method | Args | Required fields | Output |
 |--------|------|-----------------|--------|
 | `sfv()` | none | exactly 2 fields including **`name`**; the other is the digest | `name    digest` (like `hc --sfv`). On POSIX, a backslash is written as `\\`; Windows path separators stay single. A newline is written as `\n`, and a carriage return as `\r` |
-| `checksum()` | none | exactly 2 fields including **`path`**; the other is the digest | `digest path` (like `hc -c`). On POSIX, a backslash is written as `\\`; Windows path separators stay single. A newline is written as `\n`, and a carriage return as `\r`, same as the `hc` line |
-| `json()` | none | scalars, nested `Record`, `Seq` (any depth) | Compact JSON object (`std.json` minified). Nested records → objects; sequences → arrays. A `String` is always a JSON string; bytes that are not valid UTF-8 (file names, `b'…'`) become U+FFFD. Terminal sink → one object per element (NDJSON) |
+| `checksum()` | none | exactly 2 fields including **`path`**; the other is the digest | `digest  path` (like `hc -c`: two spaces, GNU text mode). On POSIX, a backslash is written as `\\`; Windows path separators stay single. A newline is written as `\n`, and a carriage return as `\r`, same as the `hc` line. A leading `*` or space stays in the name |
+| `json()` | none | scalars, nested `Record`, `Seq` (at most 256 nested arrays and objects) | Compact JSON object (`std.json` minified). Nested records → objects; sequences → arrays. A `String` is always a JSON string; bytes that are not valid UTF-8 (file names, `b'…'`) become U+FFFD. Terminal sink → one object per element (NDJSON) |
 | `jsonPretty()` | none | same as `json()` | Same as `json()`, with 2-space indentation |
 | `csv()` | none | scalar fields only | Joins all fields **in record field order** with `,` (no CSV escaping) |
 | `spaced()` | none | scalar fields only | Joins all fields in record field order with a single space |
 | `tabbed()` | none | scalar fields only | Joins all fields in record field order with a tab |
 
-`sfv` / `checksum` / `csv` / `spaced` / `tabbed` only accept scalar fields (`String`, `Int`, `Bool`). `json` / `jsonPretty` additionally accept nested `Record` and `Seq` of JSON-compatible values (`File` / `Dir` / `Hash` are still errors, though). There's **no** check that the digest field in `sfv`/`checksum` is actually CRC32; that's on you. Delimited joins are naive: paths containing `,` don't get quoted or escaped.
+`sfv` / `checksum` / `csv` / `spaced` / `tabbed` only accept scalar fields (`String`, `Int`, `Bool`). `json` / `jsonPretty` additionally accept nested `Record` and `Seq` of JSON-compatible values (`File` / `Dir` / `Hash` are still errors, though). Nesting stops at 256 arrays and objects; deeper than that is `JsonTooDeep` ("json nesting too deep"). A chain of short `let a = { t = a }` bindings builds one deep value even though each expression is shallow. There's **no** check that the digest field in `sfv`/`checksum` is actually CRC32; that's on you. Delimited joins are naive: paths containing `,` don't get quoted or escaped.
 
 ### 4.8 Hash-check methods (`File` / `String`)
 
@@ -629,7 +629,7 @@ The sink flushes each line as it goes. If a later row fails, earlier lines may a
 |-------|----------|
 | Syntax | Existing grammar failures |
 | Semantic (compile) | Undefined range variable; disallowed property for declared type; unknown/invalid method calls; nested query deeper than 64 |
-| Runtime | Missing file/dir; I/O errors; hash failures; bad regex; regex match/depth limit; other regex match failure; offset past EOF; nested query deeper than 64 |
+| Runtime | Missing file/dir; I/O errors; hash failures; bad regex; regex match/depth limit; other regex match failure; offset past EOF; nested query deeper than 64; JSON nesting deeper than 256 |
 
 Queries fail fast once an error is raised. Sink output is still progressive (§7), so earlier rows may already be on stdout.
 
@@ -712,13 +712,13 @@ This section exists to explain why the behavior is what it is. It's reference ma
 | `Seq.count()` | `Seq`-only; arity 0; returns `Int` (stored length); empty → `0`; not a property; prefer `let`/nested over singleton script-`into` (§4.9) |
 | Method arg unwrap | Method args unwrap a one-element `Seq` (name or nested query); comparisons only unwrap nested queries (§5.2) |
 | Sink output | Flush per line; `File`/`Dir`/`Hash` → path/digest line; projected `Seq` expands; Record → one line per field; Seq/nested-Record fields → `TypeMismatch` (§7) |
-| `sfv` vs `checksum` | Lookup by field name; fixed emit order: `sfv` → `name    digest`, `checksum` → `digest path` |
+| `sfv` vs `checksum` | Lookup by field name; fixed emit order: `sfv` → `name    digest`, `checksum` → `digest  path` (two spaces, GNU text mode) |
 | File `name` | Basename of `path` (no I/O), required field name for `sfv()` |
 | Method receiver syntax | Identifier (`let` / `into`) or a record literal `{…}.method()` (§4.7) |
 | Property receivers | Not only range ids: string literals and other exprs that type as a catalog kind work (`'abc'.md5`); `{…}` auto-names stay `id` / `id.prop` only (§4.2 / §5.2 / §5.4) |
 | Hyphenated names | Ids, props, and methods may use hyphens so hash names match `hc` (`sha-3-224`); no trailing `-`; signed literals like `-1` stay separate (§4.2) |
 | Delimited methods | `csv` / `spaced` / `tabbed` still join in record field order |
-| `json` shape | One object per element (NDJSON when sunk per row); not a Seq-level JSON array; strings stay JSON strings, invalid UTF-8 → U+FFFD (§4.7) |
+| `json` shape | One object per element (NDJSON when sunk per row); not a Seq-level JSON array; strings stay JSON strings, invalid UTF-8 → U+FFFD; nested arrays and objects stop at 256 (`JsonTooDeep`) (§4.7) |
 | Comments | `#…` lines of their own between queries are ignored; a comment can't sit inside a query body or after code on the same line (§5.1) |
 | Nested query depth | Max **64**; shared by compile and eval; excess → `QueryTooDeep` (§5.2 / §8) |
 | §9 module map | Stays IR-focused (`plan` / `expr` / `value` / `builtins` / `interpret` + compile); supporting modules (`diag`, `match_re`, `frontend`, …) are out of that table on purpose |

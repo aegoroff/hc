@@ -39,9 +39,10 @@ pub var syntax_check: bool = false;
 /// and inode of the opened directory, plus the Linux `statx` mount id, so a
 /// replaced directory and a second bind mount each get their own handle.
 /// A Linux walk whose mount id is missing keeps a private descriptor.
-/// Closed at translation-unit cleanup.
-/// Values never close these: row arenas free values without destructors, and
-/// script `into` bindings outlive the query that produced them.
+/// A query opens what it walks. `releaseUnused` closes handles no script
+/// `File` still borrows; translation-unit cleanup closes the rest.
+/// Row arenas free values without destructors, so only a script `into`
+/// (`WalkRef.kept`) holds a handle past the query.
 pub var walk_roots: WalkRoots = .{};
 
 const DirId = struct {
@@ -50,10 +51,16 @@ const DirId = struct {
     mnt_id: u64,
 };
 
+const Root = struct {
+    dir: std.Io.Dir,
+    /// Script `File` values that still borrow `dir`.
+    kept: u32 = 0,
+};
+
 pub const WalkRoots = struct {
-    map: std.AutoHashMapUnmanaged(DirId, std.Io.Dir) = .empty,
+    map: std.AutoHashMapUnmanaged(DirId, Root) = .empty,
     /// Linux walks with no `statx` mount id. Each holds its own descriptor.
-    unshared: std.ArrayList(std.Io.Dir) = .empty,
+    unshared: std.ArrayList(Root) = .empty,
 
     /// Returns the cached duplicate of `walk_root`, or duplicates `.` relative
     /// to it (no path resolution, so roots deeper than PATH_MAX work) and
@@ -76,27 +83,90 @@ pub const WalkRoots = struct {
         id: file_id.Id,
     ) (std.mem.Allocator.Error || std.Io.Dir.OpenError)!std.Io.Dir {
         if (cacheKey(id)) |key| {
-            if (self.map.get(key)) |dir| return dir;
+            if (self.map.get(key)) |root| return root.dir;
             const dir = try walk_root.openDir(io_, ".", .{});
             errdefer dir.close(io_);
-            try self.map.put(gpa_, key, dir);
+            try self.map.put(gpa_, key, .{ .dir = dir });
             return dir;
         }
         const dir = try walk_root.openDir(io_, ".", .{});
         errdefer dir.close(io_);
-        try self.unshared.append(gpa_, dir);
+        try self.unshared.append(gpa_, .{ .dir = dir });
         return dir;
+    }
+
+    /// One more script `File` borrows `dir`. No-op when `dir` is not cached.
+    pub fn retain(self: *WalkRoots, dir: std.Io.Dir) void {
+        self.adjust(dir, 1);
+    }
+
+    /// Drops one script borrow. The descriptor stays open until
+    /// `releaseUnused` or `deinit`.
+    pub fn release(self: *WalkRoots, dir: std.Io.Dir) void {
+        self.adjust(dir, -1);
+    }
+
+    fn adjust(self: *WalkRoots, dir: std.Io.Dir, delta: i32) void {
+        var it = self.map.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.dir.handle == dir.handle) {
+                bump(&e.value_ptr.kept, delta);
+                return;
+            }
+        }
+        for (self.unshared.items) |*root| {
+            if (root.dir.handle == dir.handle) {
+                bump(&root.kept, delta);
+                return;
+            }
+        }
+    }
+
+    /// Closes handles no script `File` still borrows. Call after a query,
+    /// once row values are done with them.
+    pub fn releaseUnused(self: *WalkRoots, io_: std.Io) void {
+        // A HashMap iterator cannot remove the current entry. Copy one key,
+        // drop the iterator, then remove it. A side list of keys would allocate.
+        while (self.unusedKey()) |key| {
+            const kv = self.map.fetchRemove(key) orelse break;
+            kv.value.dir.close(io_);
+        }
+        var i: usize = 0;
+        while (i < self.unshared.items.len) {
+            if (self.unshared.items[i].kept == 0) {
+                self.unshared.items[i].dir.close(io_);
+                _ = self.unshared.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn unusedKey(self: *WalkRoots) ?DirId {
+        var it = self.map.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.kept == 0) return e.key_ptr.*;
+        }
+        return null;
     }
 
     pub fn deinit(self: *WalkRoots, io_: std.Io, gpa_: std.mem.Allocator) void {
         var it = self.map.iterator();
-        while (it.next()) |entry| entry.value_ptr.close(io_);
+        while (it.next()) |entry| entry.value_ptr.dir.close(io_);
         self.map.deinit(gpa_);
-        for (self.unshared.items) |dir| dir.close(io_);
+        for (self.unshared.items) |root| root.dir.close(io_);
         self.unshared.deinit(gpa_);
         self.* = .{};
     }
 };
+
+fn bump(kept: *u32, delta: i32) void {
+    if (delta >= 0) {
+        kept.* += @as(u32, @intCast(delta));
+    } else {
+        kept.* -= @as(u32, @intCast(-delta));
+    }
+}
 
 /// Null when this walk must keep a private descriptor.
 /// shortcut: stx_mnt_id is reused after umount, use STATX_MNT_ID_UNIQUE if a held descriptor must outlive that recycle.
@@ -214,6 +284,39 @@ test "WalkRoots opens a new handle when the directory at a path is replaced" {
     try std.testing.expectEqual(shared_dirs, roots.map.count());
     const private_opens: usize = @as(usize, @intFromBool(!old_shared)) + if (new_shared) @as(usize, 0) else 2;
     try std.testing.expectEqual(private_opens, roots.unshared.items.len);
+}
+
+test "WalkRoots releaseUnused closes query roots and keeps a retained handle" {
+    // Arrange
+    const io_ = std.Io.Threaded.global_single_threaded.io();
+    const gpa_ = std.testing.allocator;
+    const base = "l2h_walk_roots_release";
+    std.Io.Dir.cwd().deleteTree(io_, base) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io_, base) catch {};
+    try std.Io.Dir.cwd().createDir(io_, base, std.Io.Dir.Permissions.default_dir);
+    var walk_root = try std.Io.Dir.cwd().openDir(io_, base, .{ .iterate = true });
+    defer walk_root.close(io_);
+    var f = try walk_root.createFile(io_, "x.txt", .{});
+    f.close(io_);
+    var roots: WalkRoots = .{};
+    defer roots.deinit(io_, gpa_);
+
+    // Act
+    const dropped = try roots.getOrOpen(io_, gpa_, walk_root);
+    roots.releaseUnused(io_);
+    const open_after_drop = roots.map.count() + roots.unshared.items.len;
+    const kept = try roots.getOrOpen(io_, gpa_, walk_root);
+    roots.retain(kept);
+    roots.releaseUnused(io_);
+    const st = try kept.statFile(io_, "x.txt", .{});
+    roots.release(kept);
+    roots.releaseUnused(io_);
+
+    // Assert
+    try std.testing.expectEqual(@as(usize, 0), open_after_drop);
+    try std.testing.expectEqual(std.Io.File.Kind.file, st.kind);
+    try std.testing.expectEqual(@as(usize, 0), roots.map.count() + roots.unshared.items.len);
+    _ = dropped;
 }
 
 test "WalkRoots separates bind mounts and keeps a private descriptor without a mount id" {

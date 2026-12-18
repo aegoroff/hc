@@ -222,6 +222,7 @@ pub fn messageForRuntime(err: anyerror) []const u8 {
         error.BadRegex => "invalid regular expression",
         error.RegexLimit => "regular expression exceeded the match limit",
         error.RegexFailed => "regular expression match failed",
+        error.JsonTooDeep => "json nesting too deep",
         error.InvalidStringPayload => "string payload is not valid UTF-8 for this algorithm",
         error.OffsetTooBig => blk: {
             if (pending_io_path_len == 0) break :blk modes.types.OFFSET_TOO_BIG;

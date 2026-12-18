@@ -331,6 +331,18 @@ fn createApp(gpa: std.mem.Allocator) !*App {
 ///   * `-z -10`  -> negative numeric value
 /// This rewrites such a bare value-option followed by the problematic token
 /// into the attached form (`-s=` / `-z=-10`), which yazap captures.
+fn isValueOptionTok(opt: []const u8) bool {
+    if (opt.len == 2 and opt[0] == '-') {
+        for (value_options) |o| if (opt[1] == o.short) return true;
+        return false;
+    }
+    if (std.mem.startsWith(u8, opt, "--")) {
+        const name = opt[2..];
+        for (value_options) |o| if (std.mem.eql(u8, name, o.long)) return true;
+    }
+    return false;
+}
+
 fn shouldAttach(opt_tok: []const u8, next_tok: []const u8) bool {
     const numeric = blk: {
         if (opt_tok.len == 2 and opt_tok[0] == '-') {
@@ -494,9 +506,17 @@ pub fn run(
     // Rewrite `-s ""` (empty value) and `-z -10` (negative numeric value)
     // into attached form so yazap captures them (it otherwise skips empty
     // argv elements and treats `-10` as a short option group).
+    // `--opt==value` is split into `--opt` `=value`: yazap's `=` splitter
+    // drops the empty piece and would keep only `value`. `--=` panics there.
     var argv_arena = std.heap.ArenaAllocator.init(gpa);
     defer argv_arena.deinit();
     const argv_norm = try lib.normalizeArgv(argv_arena.allocator(), argv, shouldAttach);
+    const separated = try lib.separateEqualsValue(argv_arena.allocator(), argv_norm, isValueOptionTok);
+    if (separated.rejected) |tok| {
+        try out.print("unrecognized option '{s}'\n", .{tok});
+        return .invalid_options;
+    }
+    const argv_use = separated.argv;
 
     // Empty argv / -h/--help: yazap prints structured help from the command
     // tree (algorithms → modes → options) and exits. Nested helps
@@ -505,10 +525,10 @@ pub fn run(
     const matches = blk: {
         const yazap_out = try YazapStdoutRedirect.begin();
         defer yazap_out.restore();
-        break :blk app.parseFrom(io, argv_norm) catch |err| switch (err) {
+        break :blk app.parseFrom(io, argv_use) catch |err| switch (err) {
             error.UnrecognizedCommand => {
                 // Yazap already printed "unrecognized command …" to stdout.
-                return if (argv_norm.len > 0 and knownAlgorithm(argv_norm[0]))
+                return if (argv_use.len > 0 and knownAlgorithm(argv_use[0]))
                     .invalid_command
                 else
                     .invalid_options;
@@ -762,6 +782,122 @@ test "normalizeArgv attaches empty and negative values" {
 
         // Assert
         try std.testing.expect(out.ptr == argv_slice.ptr);
+    }
+}
+
+test "--source== keeps the leading equals in the hashed string" {
+    // Arrange
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var doubled_w = std.Io.Writer.Allocating.init(arena.allocator());
+    var plain_w = std.Io.Writer.Allocating.init(arena.allocator());
+    const doubled_argv = [_][:0]const u8{ "md5", "string", "--source==abc" };
+    const plain_argv = [_][:0]const u8{ "md5", "string", "--source", "abc" };
+
+    // Act
+    const doubled = try run(arena.allocator(), std.testing.io, &doubled_w.writer, &doubled_argv);
+    const plain = try run(arena.allocator(), std.testing.io, &plain_w.writer, &plain_argv);
+
+    // Assert
+    try std.testing.expectEqual(Outcome.ok, doubled);
+    try std.testing.expectEqual(Outcome.ok, plain);
+    try std.testing.expect(!std.mem.eql(u8, doubled_w.written(), plain_w.written()));
+    var expect_w = std.Io.Writer.Allocating.init(arena.allocator());
+    const expect_argv = [_][:0]const u8{ "md5", "string", "--source", "=abc" };
+    try std.testing.expectEqual(Outcome.ok, try run(arena.allocator(), std.testing.io, &expect_w.writer, &expect_argv));
+    try std.testing.expectEqualStrings(expect_w.written(), doubled_w.written());
+}
+
+test "--= is rejected instead of panicking" {
+    // Arrange
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var writer = std.Io.Writer.Allocating.init(arena.allocator());
+    const argv = [_][:0]const u8{ "md5", "string", "--=" };
+
+    // Act
+    const outcome = try run(arena.allocator(), std.testing.io, &writer.writer, &argv);
+
+    // Assert
+    try std.testing.expectEqual(Outcome.invalid_options, outcome);
+    try std.testing.expectEqualStrings("unrecognized option '--='\n", writer.written());
+}
+
+test "--save== writes =name and leaves name untouched" {
+    // Arrange
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const input = "cli_eq_save_in.txt";
+    const decoy = "cli_eq_save_decoy";
+    const saved = "=cli_eq_save_decoy";
+    var input_f = try cwd.createFile(io, input, .{});
+    try input_f.writeStreamingAll(io, "hello");
+    input_f.close(io);
+    defer cwd.deleteFile(io, input) catch {};
+    var decoy_f = try cwd.createFile(io, decoy, .{});
+    try decoy_f.writeStreamingAll(io, "keep");
+    decoy_f.close(io);
+    defer cwd.deleteFile(io, decoy) catch {};
+    defer cwd.deleteFile(io, saved) catch {};
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var writer = std.Io.Writer.Allocating.init(arena.allocator());
+    const argv = [_][:0]const u8{ "md5", "file", "-s", input, "--save==cli_eq_save_decoy" };
+
+    // Act
+    const outcome = try run(arena.allocator(), io, &writer.writer, &argv);
+
+    // Assert
+    try std.testing.expectEqual(Outcome.ok, outcome);
+    const kept = try cwd.readFileAlloc(io, decoy, std.testing.allocator, .limited(32));
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings("keep", kept);
+    const got = try cwd.readFileAlloc(io, saved, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(got);
+    try std.testing.expect(got.len > 0);
+    // Windows save path translates \n → \r\n; compare logical lines.
+    const got_lf = try std.mem.replaceOwned(u8, std.testing.allocator, got, "\r\n", "\n");
+    defer std.testing.allocator.free(got_lf);
+    try std.testing.expectEqualStrings(writer.written(), got_lf);
+}
+
+test "three dashes and clustered shorts with == do not overwrite the save file" {
+    // Arrange
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const input = "cli_eq_reject_in.txt";
+    const decoy = "cli_eq_reject_decoy";
+    var input_f = try cwd.createFile(io, input, .{});
+    try input_f.writeStreamingAll(io, "hello");
+    input_f.close(io);
+    defer cwd.deleteFile(io, input) catch {};
+    var decoy_f = try cwd.createFile(io, decoy, .{});
+    try decoy_f.writeStreamingAll(io, "keep");
+    decoy_f.close(io);
+    defer cwd.deleteFile(io, decoy) catch {};
+
+    const bad = [_][:0]const u8{
+        "---save==cli_eq_reject_decoy",
+        "---=",
+        "-mo==cli_eq_reject_decoy",
+        "-io==cli_eq_reject_decoy",
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    for (bad) |tok| {
+        var writer = std.Io.Writer.Allocating.init(arena.allocator());
+        const argv = [_][:0]const u8{ "md5", "file", "-s", input, "-c", tok };
+
+        // Act
+        const outcome = try run(arena.allocator(), io, &writer.writer, &argv);
+
+        // Assert
+        try std.testing.expectEqual(Outcome.invalid_options, outcome);
+        const kept = try cwd.readFileAlloc(io, decoy, std.testing.allocator, .limited(32));
+        defer std.testing.allocator.free(kept);
+        try std.testing.expectEqualStrings("keep", kept);
     }
 }
 

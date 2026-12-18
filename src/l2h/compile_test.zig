@@ -102,6 +102,23 @@ fn tmpFileQueryPath(gpa: std.mem.Allocator, dir_path: []const u8, name: []const 
     return try gpa.print("{s}/{s}", .{ dir_path, name });
 }
 
+test "compile+run from string keeps a digest flag" {
+    // Arrange
+    const query =
+        \\from string s in 'abc'
+        \\from string y in s.md5
+        \\where y == '900150983CD24FB0D6963F7D28E17F72'
+        \\select y;
+    ;
+
+    // Act
+    const got = try runQuery(query);
+
+    // Assert
+    try std.testing.expectEqualStrings("", got.err);
+    try std.testing.expectEqualStrings("900150983cd24fb0d6963f7d28e17f72\n", got.out);
+}
+
 test "compile+run where/select query string" {
     // Arrange
     const query = "from string s in 'abc' where s.size > 0 select s.md5;";
@@ -1380,6 +1397,28 @@ test "compile+run file.name keeps backslash in POSIX file name" {
     try std.testing.expectEqualStrings("a\\\\b.txt\n", got.out);
 }
 
+test "compile+run from string keeps path escaping on a file name" {
+    // Arrange
+    setup();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(state.io, .{ .sub_path = "a\nb.txt", .data = "x" });
+    const dir_path = try tmpQueryPath(std.testing.allocator, tmp);
+    defer std.testing.allocator.free(dir_path);
+    const query = try std.testing.allocator.print(
+        "from dir d in '{s}' from file f in d from string n in f.name select n;",
+        .{dir_path},
+    );
+    defer std.testing.allocator.free(query);
+
+    // Act
+    const got = try runQuery(query);
+
+    // Assert
+    try std.testing.expectEqualStrings("", got.err);
+    try std.testing.expectEqualStrings("a\\nb.txt\n", got.out);
+}
+
 test "compile+run file sfv and checksum ignore declaration order" {
     // Arrange
     var tmp = std.testing.tmpDir(.{});
@@ -1414,7 +1453,7 @@ test "compile+run file sfv and checksum ignore declaration order" {
     const sum = try runQuery(sum_q);
     try std.testing.expectEqualStrings("", sum.err);
     const expect_sum = try std.testing.allocator.print(
-        "9dd4e461268c8034f5c8564e155c67a6 {s}\n",
+        "9dd4e461268c8034f5c8564e155c67a6  {s}\n",
         .{file_path},
     );
     defer std.testing.allocator.free(expect_sum);
@@ -1454,7 +1493,7 @@ test "compile+run record literal method call without let" {
     const sum = try runQuery(sum_q);
     try std.testing.expectEqualStrings("", sum.err);
     const expect_sum = try std.testing.allocator.print(
-        "9dd4e461268c8034f5c8564e155c67a6 {s}\n",
+        "9dd4e461268c8034f5c8564e155c67a6  {s}\n",
         .{file_path},
     );
     defer std.testing.allocator.free(expect_sum);
@@ -1699,6 +1738,63 @@ test "compile+run dir.tree() hashes files beyond PATH_MAX" {
     try std.testing.expectEqualStrings("", md5.err);
     try std.testing.expectEqualStrings("5\n5\n", size.out);
     try std.testing.expectEqualStrings("", size.err);
+}
+
+test "compile+run walk roots follow the saved file, not the query" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    // Arrange: one saved file, then two directories that only print size.
+    setup();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(state.io, "keep", std.Io.Dir.Permissions.default_dir);
+    try tmp.dir.writeFile(state.io, .{ .sub_path = "keep/a.txt", .data = "hello" });
+    try tmp.dir.createDir(state.io, "drop1", std.Io.Dir.Permissions.default_dir);
+    try tmp.dir.writeFile(state.io, .{ .sub_path = "drop1/a.txt", .data = "x" });
+    try tmp.dir.createDir(state.io, "drop2", std.Io.Dir.Permissions.default_dir);
+    try tmp.dir.writeFile(state.io, .{ .sub_path = "drop2/a.txt", .data = "y" });
+    const dir_path = try tmpQueryPath(std.testing.allocator, tmp);
+    defer std.testing.allocator.free(dir_path);
+    const query = try std.testing.allocator.print(
+        \\from dir d in '{s}/keep' from file f in d select f into saved;
+        \\from dir d in '{s}/drop1' from file f in d select f.size;
+        \\from dir d in '{s}/drop2' from file f in d select f.size;
+        \\from string s in 'x' select saved.md5;
+    ,
+        .{ dir_path, dir_path, dir_path },
+    );
+    defer std.testing.allocator.free(query);
+
+    const Callback = struct {
+        fn cb(ast: ?*c.fend_node_t) callconv(.c) void {
+            if (front.handleQueryAst(ast)) |r| noteReported(r);
+        }
+    };
+    state.source_name = "<query>";
+    state.source_text = query;
+    state.had_error = false;
+    state.syntax_check = false;
+    diag.clearLast();
+    diag.setOnReported(noteReported);
+    defer diag.setOnReported(null);
+    run_err_len = 0;
+    const saved_stderr = test_stderr.mute();
+    defer if (saved_stderr >= 0) test_stderr.restore(saved_stderr);
+    front.fend_translation_unit_init(Callback.cb);
+    defer front.fend_translation_unit_cleanup();
+    out_writer = .fixed(&out_buf);
+
+    // Act
+    _ = try front.parseQuery(query);
+
+    // Assert: md5("hello"), and only the saved directory's descriptor remains.
+    try std.testing.expect(!state.had_error);
+    try std.testing.expectEqualStrings("", run_err_buf[0..run_err_len]);
+    try std.testing.expectEqualStrings(
+        "1\n1\n5d41402abc4b2a76b9719d911017c592\n",
+        std.Io.Writer.buffered(&out_writer),
+    );
+    try std.testing.expectEqual(@as(usize, 1), state.walk_roots.map.count() + state.walk_roots.unshared.items.len);
 }
 
 test "compile+run walk files stay hashable after script into binding" {
@@ -3344,7 +3440,7 @@ test "compile+run record checksum via into" {
 
     // Assert
     try std.testing.expectEqualStrings("", got.err);
-    try std.testing.expectEqualStrings("900150983cd24fb0d6963f7d28e17f72 /tmp/x\n", got.out);
+    try std.testing.expectEqualStrings("900150983cd24fb0d6963f7d28e17f72  /tmp/x\n", got.out);
 }
 
 test "compile+run script record field names survive later statements" {
@@ -3361,6 +3457,23 @@ test "compile+run script record field names survive later statements" {
     // Assert
     try std.testing.expectEqualStrings("", got.err);
     try std.testing.expectEqualStrings("churn-allocator-padding-xxxxxxxx\n/tmp/x\n", got.out);
+}
+
+test "compile+run json nesting past the stringify limit is an error" {
+    // Arrange: one seed record, 256 rewraps, and the outer `{ a }` is 258 objects.
+    const gpa = std.testing.allocator;
+    var q: std.ArrayList(u8) = .empty;
+    defer q.deinit(gpa);
+    try q.appendSlice(gpa, "from string s in 'x'\nlet a = { t = s }\n");
+    for (0..256) |_| try q.appendSlice(gpa, "let a = { t = a }\n");
+    try q.appendSlice(gpa, "select { a }.json();\n");
+
+    // Act
+    const got = try runQuery(q.items);
+
+    // Assert
+    try std.testing.expectEqualStrings("", got.out);
+    try std.testing.expectEqualStrings("json nesting too deep", got.err);
 }
 
 test "compile+run record json and jsonPretty" {
