@@ -190,6 +190,83 @@ pub fn isBareNamedOption(tok: []const u8, shorts: []const u8, longs: []const []c
     return false;
 }
 
+const EqualsSplit = union(enum) {
+    keep,
+    /// Do not hand this token to yazap: 3+ leading dashes, an empty name
+    /// (`--=` / `-=`), or a short cluster whose attached value starts with `=`.
+    reject,
+    /// Index of the first `=` in a value option whose value starts with `=`.
+    split: usize,
+};
+
+/// Yazap strips every leading `-` and splits an attached value on every `=`,
+/// dropping empty pieces. `---opt==value` is therefore the same write as
+/// `--opt=value`, and `---=` panics. `split` is the index of the separator
+/// `=`; the value is the rest.
+fn classifyEquals(tok: []const u8) EqualsSplit {
+    if (tok.len < 2 or tok[0] != '-') return .keep;
+    var dashes: usize = 0;
+    while (dashes < tok.len and tok[dashes] == '-') dashes += 1;
+    if (dashes >= 3) return .reject;
+    const body_off: usize = if (dashes == 2) 2 else 1;
+    if (body_off >= tok.len) return .keep;
+    const body = tok[body_off..];
+    const eq = std.mem.findScalar(u8, body, '=') orelse return .keep;
+    if (eq == 0) return .reject;
+    if (eq + 1 >= body.len or body[eq + 1] != '=') return .keep;
+    // `-mo==report` could apply the value to either short option.
+    if (body_off == 1 and eq != 1) return .reject;
+    return .{ .split = body_off + eq };
+}
+
+/// Result of `separateEqualsValue`. `rejected` is a token yazap would misread.
+pub const SeparatedArgv = struct {
+    argv: []const [:0]const u8,
+    rejected: ?[]const u8 = null,
+};
+
+/// Turns `--opt==value` into `--opt` `=value` for options `is_value_option`
+/// accepts. Yazap then reads the value from the next argument and keeps the
+/// leading `=`. Other tokens stay put. Returns the original slice when nothing
+/// changes. `rejected` is set for `---opt`, `--=`, and `-mo==value`; `argv`
+/// is then unchanged.
+pub fn separateEqualsValue(
+    gpa: std.mem.Allocator,
+    argv: []const [:0]const u8,
+    is_value_option: *const fn (opt: []const u8) bool,
+) std.mem.Allocator.Error!SeparatedArgv {
+    var extra: usize = 0;
+    for (argv) |tok| {
+        switch (classifyEquals(tok)) {
+            .keep => {},
+            .reject => return .{ .argv = argv, .rejected = tok },
+            .split => |opt_len| if (is_value_option(tok[0..opt_len])) {
+                extra += 1;
+            },
+        }
+    }
+    if (extra == 0) return .{ .argv = argv };
+
+    const out = try gpa.alloc([:0]const u8, argv.len + extra);
+    errdefer gpa.free(out);
+    var oi: usize = 0;
+    for (argv) |tok| {
+        switch (classifyEquals(tok)) {
+            .split => |opt_len| if (is_value_option(tok[0..opt_len])) {
+                out[oi] = try gpa.dupeSentinel(u8, tok[0..opt_len], 0);
+                oi += 1;
+                out[oi] = tok[opt_len + 1 ..];
+                oi += 1;
+                continue;
+            },
+            else => {},
+        }
+        out[oi] = tok;
+        oi += 1;
+    }
+    return .{ .argv = out };
+}
+
 /// Rewrites argv when `should_attach(opt, next)` is true into `-opt=next`.
 /// Returns the original slice unchanged when no rewrite is needed.
 /// Yazap skips empty argv tokens and treats leading `-` values as options.
@@ -315,6 +392,39 @@ fn unescapeLineText(text: []const u8, buf: []u8) std.Io.Writer.Error![]u8 {
         }
     }
     return std.Io.Writer.buffered(&w);
+}
+
+fn testValueOption(opt: []const u8) bool {
+    return std.mem.eql(u8, opt, "--save") or std.mem.eql(u8, opt, "--source") or std.mem.eql(u8, opt, "-s") or std.mem.eql(u8, opt, "-o");
+}
+
+test "separateEqualsValue keeps a leading equals in the value" {
+    // Arrange
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    // Act
+    const doubled = try separateEqualsValue(gpa, &.{ "--save==report", "-s==abc", "--source===abc" }, testValueOption);
+    const single = try separateEqualsValue(gpa, &.{"--save=report"}, testValueOption);
+    const bare = try separateEqualsValue(gpa, &.{"--="}, testValueOption);
+
+    // Assert
+    try std.testing.expectEqual(@as(usize, 6), doubled.argv.len);
+    try std.testing.expectEqualStrings("--save", doubled.argv[0]);
+    try std.testing.expectEqualStrings("=report", doubled.argv[1]);
+    try std.testing.expectEqualStrings("-s", doubled.argv[2]);
+    try std.testing.expectEqualStrings("=abc", doubled.argv[3]);
+    try std.testing.expectEqualStrings("--source", doubled.argv[4]);
+    try std.testing.expectEqualStrings("==abc", doubled.argv[5]);
+    try std.testing.expect(doubled.rejected == null);
+    try std.testing.expectEqual(@as(usize, 1), single.argv.len);
+    try std.testing.expectEqualStrings("--save=report", single.argv[0]);
+    try std.testing.expectEqualStrings("--=", bare.rejected.?);
+    const triple = try separateEqualsValue(gpa, &.{"---save==report"}, testValueOption);
+    try std.testing.expectEqualStrings("---save==report", triple.rejected.?);
+    const cluster = try separateEqualsValue(gpa, &.{"-mo==report"}, testValueOption);
+    try std.testing.expectEqualStrings("-mo==report", cluster.rejected.?);
 }
 
 test "isBareNamedOption matches short and long forms" {

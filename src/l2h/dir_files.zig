@@ -11,8 +11,8 @@ const Error = builtins.Error;
 /// Yields regular files under a Dir one at a time (walk order, no sort).
 /// On POSIX each file carries the open walk-root handle plus its path
 /// relative to that root, so later open/stat never resolve a full path that
-/// may exceed PATH_MAX. The handle is borrowed from `state.walk_roots` and
-/// stays open until translation-unit cleanup.
+/// may exceed PATH_MAX. The handle is borrowed from `state.walk_roots`.
+/// A script `into` of the `File` keeps it; otherwise the query closes it.
 pub const DirFileIter = struct {
     skip_errors: bool,
     io: std.Io,

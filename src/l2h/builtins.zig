@@ -44,6 +44,8 @@ pub const Error = error{
     InvalidTreeDepth,
     /// File hash window starts past EOF (§4.5).
     OffsetTooBig,
+    /// `json` / `jsonPretty` nested past `method.MAX_JSON_DEPTH` (§4.7).
+    JsonTooDeep,
     /// UTF-16-widening algorithm (e.g. NTLM) got a non-UTF-8 `String` payload (§4.3).
     InvalidStringPayload,
 } || std.mem.Allocator.Error;
@@ -253,6 +255,7 @@ pub fn evalMethod(
                 error.InvalidMethodArity => error.InvalidMethodArity,
                 error.InvalidMethodFields => error.InvalidMethodFields,
                 error.TypeMismatch => error.TypeMismatch,
+                error.JsonTooDeep => error.JsonTooDeep,
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.WriteFailed,
             });

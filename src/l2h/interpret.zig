@@ -215,6 +215,9 @@ fn bindSource(
     if (kind == .file and src_val == .dir) {
         return .{ .dir_files = src_val.dir };
     }
+    // String → String keeps digest and path flags (§5.3, `f.name` escaping).
+    // Rebuilding via `plainStr` would drop them.
+    if (kind == .string and src_val == .string) return .{ .one = src_val };
     // Singleton: string path/digest only — no File/Dir/Hash cross-kind coercion (§3.3).
     const payload = switch (src_val) {
         .string => |s| s.bytes,
@@ -856,8 +859,9 @@ fn bindScriptValues(pc: *PipeCtx, name: []const u8, items: []const Value) Error!
         break :blk .{ .seq = seq };
     };
     // Copy first so a failed dupe leaves the previous binding in place.
-    const owned = try binding.dupe(pc.script_alloc);
+    var owned = try binding.dupe(pc.script_alloc);
     errdefer owned.free(pc.script_alloc);
+    owned.retainWalks();
     try storeScriptBinding(pc, name, owned);
 }
 
@@ -1245,6 +1249,7 @@ fn keyEqualsCached(
 /// terminal `into id;` and frees the previous value when the same name is
 /// bound again. It must outlive the query arena in `ctx.allocator`.
 pub fn run(ctx: Ctx, query: *const plan.From, script: *Env, script_alloc: std.mem.Allocator) Error!void {
+    defer state.walk_roots.releaseUnused(ctx.io);
     try runPipeline(ctx, query, script, script, 0, .sink, script_alloc);
 }
 
@@ -1282,6 +1287,26 @@ test "eval string size and md5" {
     var md5_e: Expr = .{ .kind = .{ .prop = .{ .recv = &recv, .prop = "md5", .access = .hash_algo } } };
     const md5_v = try evalExpr(ctx, &md5_e, &env, 0);
     try std.testing.expectEqualStrings("900150983cd24fb0d6963f7d28e17f72", md5_v.string.bytes);
+}
+
+test "from string preserves path escaping for a file name" {
+    // Arrange
+    const gpa = std.testing.allocator;
+    var buf: [32]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    const ctx = testCtx(gpa, &writer);
+    var env: Env = .{};
+    defer env.deinit(gpa);
+    try env.put(gpa, "f", Value.filePath("a\nb.txt"));
+    var file: Expr = .{ .kind = .{ .name = "f" } };
+    var name: Expr = .{ .kind = .{ .prop = .{ .recv = &file, .prop = "name", .access = .name } } };
+
+    // Act
+    const bound = try bindSource(ctx, .string, &name, &env, 0);
+    try sink.print(ctx, bound.one);
+
+    // Assert
+    try std.testing.expectEqualStrings("a\\nb.txt\n", writer.buffered());
 }
 
 test "negative file window method is InvalidWindow" {

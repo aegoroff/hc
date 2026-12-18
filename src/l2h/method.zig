@@ -14,12 +14,19 @@ pub const Error = error{
     InvalidMethodArity,
     InvalidMethodFields,
     TypeMismatch,
+    /// Nested JSON deeper than `MAX_JSON_DEPTH` (§4.7).
+    JsonTooDeep,
 } || std.mem.Allocator.Error || std.Io.Writer.Error;
+
+/// `std.json.Stringify` asserts in Debug/ReleaseSafe past this many nested
+/// arrays and objects. Its nesting stack is 256 bits (32 bytes); the next
+/// `beginObject` / `beginArray` panics with index 32.
+pub const MAX_JSON_DEPTH: u32 = 256;
 
 /// Record formatters. `sfv` / `checksum` look up fields **by name** and always
 /// emit a fixed order (independent of declaration order in `{…}`):
 /// - `sfv`: requires `name` + one other field → `name    digest` (`hc --sfv`)
-/// - `checksum`: requires `path` + one other field → `digest path` (`hc -c`)
+/// - `checksum`: requires `path` + one other field → `digest  path` (`hc -c`, two spaces)
 pub const Formatter = enum {
     sfv,
     checksum,
@@ -214,28 +221,30 @@ fn formatJson(gpa: std.mem.Allocator, rec: *const value.Record, pretty: bool) Er
         .writer = &out.writer,
         .options = .{ .whitespace = if (pretty) .indent_2 else .minified },
     };
-    try writeJsonRecord(gpa, &w, rec);
+    try writeJsonRecord(gpa, &w, rec, 0);
     return try out.toOwnedSlice();
 }
 
-fn writeJsonRecord(gpa: std.mem.Allocator, w: *std.json.Stringify, rec: *const value.Record) Error!void {
+fn writeJsonRecord(gpa: std.mem.Allocator, w: *std.json.Stringify, rec: *const value.Record, depth: u32) Error!void {
+    if (depth >= MAX_JSON_DEPTH) return error.JsonTooDeep;
     try w.beginObject();
     for (rec.fields) |f| {
         try w.objectField(f.name);
-        try writeJsonValue(gpa, w, f.value);
+        try writeJsonValue(gpa, w, f.value, depth + 1);
     }
     try w.endObject();
 }
 
-fn writeJsonValue(gpa: std.mem.Allocator, w: *std.json.Stringify, v: value.Value) Error!void {
+fn writeJsonValue(gpa: std.mem.Allocator, w: *std.json.Stringify, v: value.Value, depth: u32) Error!void {
     switch (v) {
         .string => |s| try writeJsonString(gpa, w, s.bytes),
         .int => |n| try w.write(n),
         .bool => |b| try w.write(b),
-        .record => |rec| try writeJsonRecord(gpa, w, rec),
+        .record => |rec| try writeJsonRecord(gpa, w, rec, depth),
         .seq => |s| {
+            if (depth >= MAX_JSON_DEPTH) return error.JsonTooDeep;
             try w.beginArray();
-            for (s.items) |item| try writeJsonValue(gpa, w, item);
+            for (s.items) |item| try writeJsonValue(gpa, w, item, depth + 1);
             try w.endArray();
         },
         .file, .dir, .hash => return error.TypeMismatch,
@@ -306,7 +315,7 @@ test "checksum emits digest then path regardless of field order" {
     defer std.testing.allocator.free(c);
 
     // Assert
-    try std.testing.expectEqualStrings("00000000 /tmp/a.txt", c);
+    try std.testing.expectEqualStrings("00000000  /tmp/a.txt", c);
 }
 
 test "checksum and sfv keep a newline inside the name on one line" {
@@ -329,9 +338,33 @@ test "checksum and sfv keep a newline inside the name on one line" {
     defer std.testing.allocator.free(sfv);
 
     // Assert
-    try std.testing.expectEqualStrings("\\00000000 a\\nb|c", checksum);
+    try std.testing.expectEqualStrings("\\00000000  a\\nb|c", checksum);
     try std.testing.expectEqualStrings("a\\nb    00000000", sfv);
     try std.testing.expect(std.mem.findScalar(u8, checksum, '\n') == null);
+}
+
+test "checksum text mode keeps a leading star or space in the path" {
+    // Arrange
+    var star_fields = [_]value.RecordField{
+        .{ .name = "path", .value = value.Value.plainStr("*foo") },
+        .{ .name = "crc32", .value = value.Value.plainStr("00000000") },
+    };
+    var star_rec: value.Record = .{ .fields = &star_fields };
+    var space_fields = [_]value.RecordField{
+        .{ .name = "path", .value = value.Value.plainStr(" foo") },
+        .{ .name = "crc32", .value = value.Value.plainStr("00000000") },
+    };
+    var space_rec: value.Record = .{ .fields = &space_fields };
+
+    // Act
+    const star = try callFormatter(std.testing.allocator, .checksum, &star_rec, &.{});
+    defer std.testing.allocator.free(star);
+    const space = try callFormatter(std.testing.allocator, .checksum, &space_rec, &.{});
+    defer std.testing.allocator.free(space);
+
+    // Assert
+    try std.testing.expectEqualStrings("00000000  *foo", star);
+    try std.testing.expectEqualStrings("00000000   foo", space);
 }
 
 test "checksum marks an escaped backslash in GNU format" {
@@ -348,9 +381,9 @@ test "checksum marks an escaped backslash in GNU format" {
 
     // Assert
     const expected = if (comptime @import("builtin").target.os.tag == .windows)
-        "00000000 a\\b"
+        "00000000  a\\b"
     else
-        "\\00000000 a\\\\b";
+        "\\00000000  a\\\\b";
     try std.testing.expectEqualStrings(expected, checksum);
 }
 
@@ -386,6 +419,88 @@ test "json and jsonPretty" {
     const pretty = try callFormatter(std.testing.allocator, .json_pretty, &rec, &.{});
     defer std.testing.allocator.free(pretty);
     try std.testing.expectEqualStrings("{\n  \"a\": \"x\",\n  \"n\": 1\n}", pretty);
+}
+
+fn nestedJson(gpa: std.mem.Allocator, n: usize, seqs: bool) !value.Value {
+    var current: value.Value = .{ .int = 1 };
+    for (0..n) |_| {
+        if (seqs) {
+            const items = try gpa.alloc(value.Value, 1);
+            items[0] = current;
+            const seq = try gpa.create(value.Seq);
+            seq.* = .{ .items = items };
+            current = .{ .seq = seq };
+        } else {
+            const fields = try gpa.alloc(value.RecordField, 1);
+            fields[0] = .{ .name = "t", .value = current };
+            const rec = try gpa.create(value.Record);
+            rec.* = .{ .fields = fields };
+            current = .{ .record = rec };
+        }
+    }
+    return current;
+}
+
+fn freeNestedJson(gpa: std.mem.Allocator, v: value.Value) void {
+    var cur = v;
+    while (true) {
+        switch (cur) {
+            .record => |rec| {
+                const inner = rec.fields[0].value;
+                gpa.free(rec.fields);
+                gpa.destroy(rec);
+                cur = inner;
+            },
+            .seq => |s| {
+                const inner = s.items[0];
+                gpa.free(s.items);
+                gpa.destroy(s);
+                cur = inner;
+            },
+            else => return,
+        }
+    }
+}
+
+test "json accepts MAX_JSON_DEPTH records and rejects one more" {
+    // Arrange
+    const gpa = std.testing.allocator;
+    const ok_v = try nestedJson(gpa, MAX_JSON_DEPTH, false);
+    defer freeNestedJson(gpa, ok_v);
+    const deep_v = try nestedJson(gpa, MAX_JSON_DEPTH + 1, false);
+    defer freeNestedJson(gpa, deep_v);
+
+    // Act
+    const ok = try callFormatter(gpa, .json, ok_v.record, &.{});
+    defer gpa.free(ok);
+    const err = callFormatter(gpa, .json, deep_v.record, &.{});
+
+    // Assert
+    try std.testing.expect(std.mem.startsWith(u8, ok, "{\"t\":"));
+    try std.testing.expectError(error.JsonTooDeep, err);
+}
+
+test "json rejects a sequence nested past MAX_JSON_DEPTH" {
+    // Arrange: the outer record is one level, so 255 nested sequences stay
+    // inside the limit and 256 cross it.
+    const gpa = std.testing.allocator;
+    const inner = try nestedJson(gpa, MAX_JSON_DEPTH - 1, true);
+    defer freeNestedJson(gpa, inner);
+    var ok_fields = [_]value.RecordField{.{ .name = "a", .value = inner }};
+    var ok_rec: value.Record = .{ .fields = &ok_fields };
+    const too_deep = try nestedJson(gpa, MAX_JSON_DEPTH, true);
+    defer freeNestedJson(gpa, too_deep);
+    var deep_fields = [_]value.RecordField{.{ .name = "a", .value = too_deep }};
+    var deep_rec: value.Record = .{ .fields = &deep_fields };
+
+    // Act
+    const ok = try callFormatter(gpa, .json, &ok_rec, &.{});
+    defer gpa.free(ok);
+    const err = callFormatter(gpa, .json, &deep_rec, &.{});
+
+    // Assert
+    try std.testing.expect(std.mem.startsWith(u8, ok, "{\"a\":["));
+    try std.testing.expectError(error.JsonTooDeep, err);
 }
 
 test "json nests records and sequences" {
